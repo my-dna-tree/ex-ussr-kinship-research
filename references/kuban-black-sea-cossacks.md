@@ -82,4 +82,4 @@ A namesake in the right village is a lead. Compare the wife, children, ages and 
 
 The [open catalogue](https://krdar.kaisa.ru/) lists files. Image access through the [archives portal](https://kubanarchives.ru/) may require payment. See the Krasnodar entry in [the source catalogue](seed-sources.md) for the current terms to check before use.
 
-Before paying, prepare the list of files from the catalogue. Record file numbers and frames read, so that another paid session does not repeat them.
+Before the user pays (`SKILL.md`, rule 12), prepare the list of files from the catalogue. Record file numbers and frames read, so that another paid session does not repeat them.
