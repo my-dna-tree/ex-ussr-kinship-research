@@ -7,6 +7,7 @@ No network access or file writes. Output includes private tree data: keep it loc
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
 import hashlib
 import json
 import re
@@ -29,6 +30,8 @@ REFERENCE_TAGS = {"SOUR", "NOTE", "SNOTE", "OBJE", "REPO"}
 CITATION_TAGS = {"SOUR", "PAGE", "TITL", "CALN", "REPO", "_ARCHIVE", "_FOND", "_OPIS", "_DELO"}
 ARCHIVE_WORDS = re.compile(r"(?i)(?:\b(?:fond|fonds|opis|folio|archive|фонд|опись|справа|архив)\b|(?:^|\s)(?:ф|оп|д|л)\.[ \t]*\d)")
 URL = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+EVENTS = set("BIRT BAPM CHR CHRA MARR MARB MARC MARL MARS DIV DIVF ANUL ENGA DEAT BURI CREM CENS RESI "
+             "EVEN IMMI EMIG ADOP NATU BARM BASM BLES CONF FCOM GRAD ORDN PROB RETI WILL".split())
 POINTER = re.compile(r"^@[^@\s]+@$")
 SECRET_KEY_PART = re.compile(r"(?i)(?:^|[_-])(?:token|secret|password|passwd|pass|credential|signature|sig|authorization|auth|session|api[_-]?key|key|code)(?:$|[_-])")
 SECRET_ASSIGNMENT = re.compile(
@@ -97,15 +100,31 @@ def finding(kind, owner, path, value, **extra):
     return item
 
 
-def joined(node):
-    """Reconstruct continuation text without changing its whitespace or URI tokens."""
-    result = node.value or ""
+def segments(node):
+    yield node.line, node.value or ""
     for child in node.children:
         if child.tag == "CONC":
-            result += child.value or ""
+            yield child.line, child.value or ""
         elif child.tag == "CONT":
-            result += "\n" + (child.value or "")
-    return result
+            yield child.line, "\n" + (child.value or "")
+
+
+def joined(node):
+    """Reconstruct continuation text without changing its whitespace or URI tokens."""
+    return "".join(text for _, text in segments(node))
+
+
+def url_lines(node, matches):
+    """Physical spans in unmodified joined text, separate from the logical GEDCOM path."""
+    ends, lines = [], []
+    offset = 0
+    for line, text in segments(node):
+        if text:
+            offset += len(text)
+            ends.append(offset)
+            lines.append(line)
+    for match in matches:
+        yield lines[bisect_right(ends, match.start()):bisect_left(ends, match.end()) + 1]
 
 
 def part(node):
@@ -267,8 +286,14 @@ def inventory(path, people, families, all_records=False):
                 if matches:
                     context_id = f"CTX-{len(contexts) + 1}"
                     contexts[context_id] = safe_value
+                    spans = url_lines(node, matches) if value == safe_value and not recovered else None
                     for match in matches:
-                        findings.append(finding("url", owner, path_parts, match.group(), context_id=context_id))
+                        item = finding("url", owner, path_parts, match.group(), context_id=context_id)
+                        if spans is not None:
+                            lines = next(spans)
+                            if lines != [node.line]:
+                                item["url_lines"] = lines
+                        findings.append(item)
             for child in reversed(node.children):
                 if child.tag not in {"CONT", "CONC"}:
                     stack.append((child, path_parts + [part(child)], active, depth))
@@ -286,6 +311,30 @@ def inventory(path, people, families, all_records=False):
                             "Untraversed shared records may be unlinked or belong to an unselected person; they were not read as leads.",
                             "Common URL credentials and secret assignments are redacted; other sensitive data may remain.",
                             "This output can contain private information. Do not send it to an external service by default."]}
+    if len(selected_people) == 1 and not selected_families:
+        # Preserve only case-shaped hints for local reconciliation. REFN is user-defined.
+        subject = by_id[next(iter(selected_people))]
+        # Preserve event context once per cited event, without walking other people.
+        events = {node.line: node for root in roots for node in root.children
+                  if node.tag in EVENTS}
+        details = {}
+        for item in findings:
+            path = item["path"]
+            if len(path) < 2 or path[1]["line"] not in events:
+                continue
+            node = events[path[1]["line"]]
+            if str(node.line) not in details:
+                details[str(node.line)] = {tag: joined(node.first(tag)) for tag in ("DATE", "PLAC", "TYPE")
+                                           if node.first(tag) is not None}
+        if details:
+            result["selection"]["event_details"] = details
+        result["selection"]["case_refn_hints"] = sorted({
+            child.value for child in subject.children
+            if child.tag == "REFN" and re.fullmatch(r"P-[0-9]+", child.value or "")
+            and not any(part.tag in {"CONT", "CONC"} or
+                        (part.tag == "TYPE" and joined(part).strip().casefold() != "case")
+                        for part in child.children)
+        })
     return clean_output(result)
 
 

@@ -16,11 +16,13 @@ from pathlib import Path
 from typing import Iterable
 
 if __package__:
+    from .chronology import Limits, chronology
     from .hash_artifact import sha256_file
     from .research_common import bounded_report_text, checked_directory, configure_utf8_stdio
     from .register_search import is_url_locator
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parent))  # python -I omits the script directory.
+    from chronology import Limits, chronology
     from hash_artifact import sha256_file
     from research_common import bounded_report_text, checked_directory, configure_utf8_stdio
     from register_search import is_url_locator
@@ -69,6 +71,33 @@ VALID_CLAIM_STATUSES = {
     "contradicted",
     "unresolved",
 }
+
+
+# Схемы и сверка GEDCOM читают ровно эти типы; остальные связи они молча пропускают.
+DRAWN_RELATIONSHIP_TYPES = {"parent-of", "spouse-of", "spouse"}
+# Словарь типов открыт (sibling-of, associate-of), поэтому отмечаются только двойники читаемых типов.
+RELATIONSHIP_TYPE_LOOKALIKES = {
+    "parent": "parent-of", "father": "parent-of", "mother": "parent-of",
+    "father-of": "parent-of", "mother-of": "parent-of", "parents-of": "parent-of",
+    "child": "parent-of", "child-of": "parent-of", "son-of": "parent-of", "daughter-of": "parent-of",
+    "husband": "spouse-of", "wife": "spouse-of", "husband-of": "spouse-of", "wife-of": "spouse-of",
+    "spouses": "spouse-of", "married-to": "spouse-of",
+}
+
+
+def relationship_type_warning(value: str) -> str | None:
+    """Пояснение для пустого типа связи или написания, которое не прочитают схемы и сверка GEDCOM."""
+    if value in DRAWN_RELATIONSHIP_TYPES:
+        return None
+    if not value:
+        return "не указан relationship_type; связь не попадёт в схемы и сверку GEDCOM"
+    normalized = "-".join(value.casefold().replace("_", " ").replace("-", " ").split())
+    expected = normalized if normalized in DRAWN_RELATIONSHIP_TYPES else RELATIONSHIP_TYPE_LOOKALIKES.get(normalized)
+    if expected is None:
+        return None
+    hint = "; person_a_id должен быть родителем, person_b_id ребёнком" if expected == "parent-of" else ""
+    return (f"relationship_type {value!r} не читают схемы и сверка GEDCOM; "
+            f"возможно, нужен {expected}{hint}")
 
 
 def split_ids(value: str) -> list[str]:
@@ -591,7 +620,27 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Возвращать ненулевой код также при предупреждениях",
     )
-    return parser.parse_args()
+    group = parser.add_argument_group("Хронология")
+    group.add_argument("--check-chronology", action="store_true",
+                       help="Сопоставить даты жизни и явно биологические связи parent-of")
+    thresholds = {
+        "min_parent_age": "Минимальный возраст родителя в полных годах",
+        "max_parent_age": "Максимальный возраст родителя в полных годах",
+        "max_lifespan": "Верхняя граница продолжительности жизни в полных годах",
+        "max_posthumous_days": "Порог проверки числа дней от смерти родителя до рождения ребёнка",
+    }
+    defaults = Limits()
+    for key, label in thresholds.items():
+        group.add_argument("--" + key.replace("_", "-"), type=int, metavar="N",
+                           help=f"{label} (по умолчанию {getattr(defaults, key)})")
+    args = parser.parse_args()
+    overrides = {key: getattr(args, key) for key in thresholds if getattr(args, key) is not None}
+    if overrides and not args.check_chronology:
+        parser.error("для изменения порогов нужен --check-chronology")
+    args.limits = Limits(**overrides)
+    if any(value < 0 for value in overrides.values()) or args.limits.min_parent_age > args.limits.max_parent_age:
+        parser.error("пороги должны быть неотрицательными, минимальный возраст не может превышать максимальный")
+    return args
 
 
 def main() -> int:
@@ -717,6 +766,11 @@ def main() -> int:
         confidence = row.get("confidence", "")
         if confidence not in VALID_CONFIDENCE:
             warnings.append(f"{relation_id}: confidence {confidence!r} вне шкалы low/moderate/high")
+        # В старых реестрах колонки может не быть: тогда сообщать о каждой строке незачем.
+        if "relationship_type" in row:
+            type_warning = relationship_type_warning(row["relationship_type"])
+            if type_warning:
+                warnings.append(f"{relation_id}: {type_warning}")
         for person_field in ("person_a_id", "person_b_id"):
             person_id = row.get(person_field, "")
             if person_id and person_id not in person_ids:
@@ -935,6 +989,9 @@ def main() -> int:
     if artifacts_without_search_rows is not None:
         summary["artifacts_without_search_rows"] = artifacts_without_search_rows
 
+    if args.check_chronology:
+        summary["chronology"] = chronology(persons, relationships, args.limits, errors, warnings)
+
     if args.verify_local_files:
         summary["local_files"] = verify_local_files(case_dir, artifacts, errors, warnings)
 
@@ -968,6 +1025,11 @@ def main() -> int:
             line = ", ".join(f"{status}={counts[status]}" for status in sorted(counts))
             pending = sum(counts.get(status, 0) for status in open_statuses)
             print(f"- {label}: {line or 'нет'}; без кроссподтверждения: {pending}")
+        if args.check_chronology:
+            stats = summary["chronology"]
+            print(f"- хронология: биологических связей={stats['biological_links']}, "
+                  f"связей с родителями без проверки (не biological)={stats['unchecked_parent_links']}, "
+                  f"не разобрано непустых дат={stats['skipped_estimates']}")
         if args.verify_local_files:
             counts = summary["local_files"]
             print(f"- локальные файлы: совпало={counts['matched']}, расхождений={counts['mismatched']}, "

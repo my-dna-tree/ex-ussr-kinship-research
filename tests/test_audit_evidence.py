@@ -75,6 +75,66 @@ class AuditCase(unittest.TestCase):
             ARTIFACT.format(id="A-0002", group=second_group, claims="C-0001"),
         )
 
+    def test_chronology_opt_in_strict_json_and_privacy(self):
+        self.update_row("person-register.csv", "P-0001", birth_estimate="1928")
+        self.update_row("person-register.csv", "P-0002", birth_estimate="1908-03-12",
+                        death_estimate="1888", living_status="unknown", preferred_label="Не выводить имя")
+        self.append("relationship-register.csv", RELATION.format(
+            id="R-0001", claims="", artifacts="", groups="", status="single-source"))
+        before = {f: f.read_bytes() for f in self.case.glob("*.csv")}
+        default = self.run_script("audit_evidence.py", "--strict", "--json")
+        self.assertEqual(default.returncode, 0, default.stdout)
+        self.assertNotIn("chronology", json.loads(default.stdout)["summary"])
+
+        flags = ("--check-chronology", "--strict")
+        result = self.run_script("audit_evidence.py", *flags, "--json")
+        self.assertEqual(result.returncode, 1)
+        report = json.loads(result.stdout)
+        self.assertEqual(len(report["errors"]), 2)
+        self.assertIn("[CHR001] P-0002", report["errors"][0])
+        self.assertIn("[CHR002] R-0001", report["errors"][1])
+        self.assertEqual(report["summary"]["chronology"]["biological_links"], 1)
+        text = self.run_script("audit_evidence.py", "--check-chronology")
+        self.assertEqual(text.returncode, 1)
+        for error in report["errors"]:
+            self.assertIn(error, text.stdout)
+        for value in ("Не выводить имя", "1908-03-12", "1888"):
+            self.assertNotIn(value, text.stdout + result.stdout)
+        self.assertEqual(self.audit(*flags), report)
+        self.assertEqual(before, {f: f.read_bytes() for f in self.case.glob("*.csv")})
+
+    def test_chronology_warning_exit_and_limits(self):
+        self.update_row("person-register.csv", "P-0001", birth_estimate="1800", death_estimate="1915")
+        flags = ("--check-chronology", "--json")
+        result = self.run_script("audit_evidence.py", *flags)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("[CHR005]", json.loads(result.stdout)["warnings"][0])
+        self.assertEqual(self.run_script("audit_evidence.py", *flags, "--strict").returncode, 1)
+        self.assertEqual(self.run_script("audit_evidence.py", *flags, "--strict", "--max-lifespan", "115").returncode, 0)
+        for args in [("--max-lifespan", "120"), (*flags, "--max-posthumous-days", "-1"),
+                     (*flags, "--min-parent-age", "60", "--max-parent-age", "50")]:
+            self.assertEqual(self.run_script("audit_evidence.py", *args).returncode, 2)
+
+    def test_chronology_parent_and_posthumous_thresholds(self):
+        self.update_row("person-register.csv", "P-0001", birth_estimate="1880-04-01", death_estimate="1900-01-01")
+        self.update_row("person-register.csv", "P-0002", birth_estimate="1900-04-01")
+        self.append("relationship-register.csv", RELATION.format(
+            id="R-0001", claims="", artifacts="", groups="", status="single-source"))
+        flags = ("--check-chronology", "--strict")
+        self.assertEqual(self.audit(*flags)["warnings"], [])
+        for flag, value, code in [("--min-parent-age", "21", "CHR003"), ("--max-parent-age", "19", "CHR004"),
+                                  ("--max-posthumous-days", "89", "CHR006")]:
+            with self.subTest(flag=flag):
+                self.assertIn(code, self.audit(*flags, flag, value)["warnings"][0])
+
+    def test_chronology_optional_columns_and_unparsed_estimates(self):
+        self.update_row("person-register.csv", "P-0001", birth_estimate="about 1881 (age 43 in 1924)")
+        self.assertEqual(self.audit("--check-chronology")["summary"]["chronology"]["skipped_estimates"], 1)
+        (self.case / "person-register.csv").write_text("person_id\nP-0001\nP-0002\n", encoding="utf-8")
+        result = self.audit("--check-chronology")
+        self.assertEqual(result["errors"] + result["warnings"], [])
+        self.assertEqual(result["summary"]["chronology"]["skipped_estimates"], 0)
+
     def test_person_sources_and_search_targets_resolve_in_the_case(self):
         self.append("artifact-register.csv", ARTIFACT.format(id="A-0001", group="G1", claims=""))
         self.update_row("person-register.csv", "P-0001", source_artifact_ids="A-0001; A-9999")
@@ -292,6 +352,41 @@ class AuditCase(unittest.TestCase):
         self.assertTrue(any("R-0001: статус corroborated, но указано независимых групп: 1" in w
                             for w in result["warnings"]))
 
+    def test_relationship_type_lookalikes_are_reported(self):
+        """parent вместо parent-of молча выпадал из схем, а аудит ошибок не находил."""
+        kinds = {
+            "R-0001": ("parent", "parent-of"), "R-0002": ("Parent_Of", "parent-of"),
+            "R-0003": ("child-of", "parent-of"), "R-0004": ("wife-of", "spouse-of"),
+            "R-0005": ("", None),
+            "R-0006": ("parent-of", None), "R-0007": ("spouse-of", None), "R-0008": ("spouse", None),
+            "R-0009": ("sibling-of", None), "R-0010": ("associate-of", None),
+        }
+        for record_id, (kind, _) in kinds.items():
+            self.append("relationship-register.csv",
+                        RELATION.format(id=record_id, claims="", artifacts="", groups="", status="hypothesis"))
+            self.update_row("relationship-register.csv", record_id, relationship_type=kind)
+        result = self.audit()
+        self.assertEqual(result["errors"], [])
+        found = {w.split(":")[0]: w for w in result["warnings"] if "relationship_type" in w}
+        self.assertEqual(set(found), {"R-0001", "R-0002", "R-0003", "R-0004", "R-0005"})
+        for record_id, (_, expected) in kinds.items():
+            if expected:
+                self.assertIn(f"возможно, нужен {expected}", found[record_id])
+        self.assertIn("не указан relationship_type", found["R-0005"])
+
+    def test_missing_relationship_type_column_is_not_reported_per_row(self):
+        self.append("relationship-register.csv",
+                    RELATION.format(id="R-0001", claims="", artifacts="", groups="", status="hypothesis"))
+        path = self.case / "relationship-register.csv"
+        with path.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.DictReader(handle))
+        fields = [name for name in rows[0] if name != "relationship_type"]
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
+            writer.writeheader()
+            writer.writerows(rows)
+        self.assertFalse(any("relationship_type" in w for w in self.audit()["warnings"]))
+
     def test_strong_corroboration_needs_one_direct_original_record(self):
         self.two_artifacts()
         self.update_row("artifact-register.csv", "A-0001", originality="derivative", provenance_level="documented")
@@ -386,6 +481,27 @@ class AuditCase(unittest.TestCase):
         result = self.audit()
         self.assertFalse(any(e.startswith("R-0001") for e in result["errors"]))
         self.assertTrue(any("R-0002: independence_group G9" in e for e in result["errors"]))
+
+    def test_parent_claim_only_backs_the_linked_relationship(self):
+        self.append("person-register.csv", PERSON.format(id="P-0003"))
+        self.append("artifact-register.csv", ARTIFACT.format(id="A-0001", group="G1", claims="C-0001"))
+        self.append("claims-register.csv",
+                    "C-0001,P-0001 is parent of P-0002,P-0001;P-0002,parentage,A-0001,G1,,single-source,moderate,act,")
+        self.append("relationship-register.csv",
+                    RELATION.format(id="R-0001", claims="C-0001", artifacts="", groups="G1", status="single-source"),
+                    "R-0002,P-0003,parent-of,P-0002,biological,,,,G1,hypothesis,low,other candidate")
+
+        # The scan reached through C-0001 backs R-0001 without a second copy.
+        # A competing parent of the same child cannot borrow that source.
+        result = self.audit()
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("R-0002: independence_group G1", result["errors"][0])
+
+        self.update_row("relationship-register.csv", "R-0002", independence_groups="")
+        self.update_row("relationship-register.csv", "R-0001", claim_ids="")
+        result = self.audit()
+        self.assertEqual(len(result["errors"]), 1)
+        self.assertIn("R-0001: independence_group G1", result["errors"][0])
 
     def test_report_unknown_ids_are_errors(self):
         self.two_artifacts()
